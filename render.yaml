@@ -1,0 +1,10 @@
+# Render reads this when the folder is its own repository (docs/online.md).
+services:
+  - type: web
+    name: archer-relay
+    runtime: node
+    plan: free
+    region: singapore
+    buildCommand: "true"
+    startCommand: node server.mjs
+    healthCheckPath: /health
