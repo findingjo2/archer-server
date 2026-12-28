@@ -37,6 +37,55 @@ const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".
 
 const rooms = new Map();  // kind:code -> {key, code, v, arena, playing, next, clients: Map(id -> client)}
 
+// The scores of the endless trial. Kept in memory only: a free host forgets them when it sleeps, so whoever asks also
+// hands over the rows it saw last and the board fills up again. A row = {id, nm, ch, s, sec, lv, won}; the id a game
+// sends as "me" is its own secret, and the board shows only a hash of it.
+//   POST /score {"me":row?,"rows":[rows seen last]}  ->  {"rows":[the best 50]}
+const BOARD_KEEP = 300, BOARD_SHOW = 50, BOARD_BODY = 16000;
+const board = new Map();
+const asked = new Map();   // address -> how often it asked in this minute
+const num = (v, lo, hi) => (Number.isFinite(v) ? Math.min(hi, Math.max(lo, Math.floor(v))) : lo);
+export function boardRow(q, own) {
+  if (!q || typeof q !== "object") return null;
+  const id = String(q.id || "").replace(/[^a-z0-9]/g, "").slice(0, 24);
+  const r = { id: own ? "h" + crypto.createHash("sha256").update(id).digest("hex").slice(0, 16) : id,
+    nm: String(q.nm || "").replace(/[^A-Za-z0-9]/g, "").slice(0, 16), ch: num(q.ch, 0, 4), s: num(q.s, 0, 999999), sec: num(q.sec, 0, 5999),
+    lv: num(q.lv, 1, 999), won: q.won === true };
+  if (id.length < 8 || r.s <= 0 || (!own && id[0] !== "h")) return null;
+  if (r.s > r.sec * 130 + (r.won ? 25000 : 2000) || (r.won && r.sec < 1800)) return null;   // more than the time allows
+  return r;
+}
+function boardAdd(r) { const o = r && board.get(r.id); if (r && (!o || o.s < r.s)) board.set(r.id, r); }
+function boardTop(n) { return [...board.values()].sort((a, b) => b.s - a.s).slice(0, n); }
+function score(req, res) {
+  const head = { "content-type": "application/json", "access-control-allow-origin": "*", "cache-control": "no-store" };
+  if (req.method !== "POST") { res.writeHead(405, head); res.end("{}"); return; }
+  const from = String(req.headers["x-forwarded-for"] || req.socket.remoteAddress || "").split(",")[0];
+  const n = (asked.get(from) || 0) + 1;
+  asked.set(from, n);
+  if (n > 30) { res.writeHead(429, head); res.end("{}"); req.resume(); return; }
+  let body = "";
+  req.setEncoding("utf8");
+  req.on("data", (d) => { body += d; if (body.length > BOARD_BODY) req.destroy(); });
+  req.on("error", () => {});
+  req.on("end", () => {
+    let m;
+    try { m = JSON.parse(body); } catch { m = null; }
+    let you = "";
+    if (m && typeof m === "object") {
+      if (Array.isArray(m.rows)) for (const q of m.rows.slice(0, 50)) boardAdd(boardRow(q, false));
+      const me = boardRow(m.me, true);
+      if (me) { you = me.id; boardAdd(me); }
+      if (board.size > BOARD_KEEP) { const keep = boardTop(BOARD_KEEP - 50); board.clear(); for (const r of keep) board.set(r.id, r); }
+    }
+    const out = JSON.stringify({ you, rows: boardTop(BOARD_SHOW) });
+    sent += out.length;
+    res.writeHead(200, head);
+    res.end(out);
+  });
+}
+setInterval(() => asked.clear(), 60000).unref();
+
 const server = http.createServer((req, res) => {
   let p;
   try { p = decodeURIComponent(new URL(req.url, "http://x").pathname); } catch { res.writeHead(400); res.end(); return; }   // (a crooked address must not stop the server)
@@ -45,6 +94,7 @@ const server = http.createServer((req, res) => {
     res.end("ok rooms " + rooms.size + " hands " + hands + " sent " + (sent / 1e6).toFixed(2) + " MB");
     return;
   }
+  if (p === "/score") { score(req, res); return; }
   if (p.endsWith("/")) p += "index.html";
   const file = path.join(WEB, p);
   if (!file.startsWith(WEB + path.sep) || !fs.existsSync(file) || !fs.statSync(file).isFile()) { res.writeHead(404); res.end("not found"); return; }
