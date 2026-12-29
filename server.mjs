@@ -1,5 +1,5 @@
 // Archer Survival online: one small server that hands out the web build and passes messages between the
-// players of a room. It keeps no accounts and stores nothing; the match itself runs in the browsers.
+// players of a room. It keeps no accounts and stores nothing but reports of bad chat, in its log; the match itself runs in the browsers.
 //
 //   node server/server.mjs            (PORT, default 8787; WEB = folder of the web build, default ../build/web)
 //
@@ -13,6 +13,9 @@
 //   client -> relay   any JSON object; it is passed on to the others in the room as {"f":<sender id>,"m":<object>}
 //                     (with "to":<id> only to that one).
 //                     {"k":"kick","id":n} from the one who came first: hand n is told {"k":"out"} and let go.
+//                     {"k":"report","id":n,"s":words}: hand n is told on. Nobody else hears of it; it is written to the
+//                     log with what n said last, and n's chat goes no further once REPORTS others told on them.
+//                     The one who told gets {"k":"told"}.
 //                     {"k":"go",...} marks the room as playing (nobody else gets in, and whoever goes silent for
 //                     SILENT ms is dropped so the others are not left waiting); {"k":"over"} opens it again.
 // Messages are handled one at a time and handed to everyone in the same order.
@@ -31,6 +34,8 @@ const SILENT = 6000;      // ms without a word, while a match runs
 const MAX_MSG = 60000;    // bytes in one message (a running match handed to a newcomer comes in pieces of 24000 letters)
 const MAX_ROOMS = 500;
 const MAX_HANDS = 1000;   // on the whole server
+const SAID = 8;           // lines of chat remembered of each hand while they are in, for a report
+const REPORTS = 2;        // so many different hands of the room, and one is not heard any more
 let hands = 0, sent = 0;
 const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".wasm": "application/wasm", ".pck": "application/octet-stream",
   ".png": "image/png", ".ico": "image/x-icon", ".json": "application/json", ".css": "text/css", ".svg": "image/svg+xml" };
@@ -113,7 +118,7 @@ server.on("upgrade", (req, sock) => {
   sock.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " +
     crypto.createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64") + "\r\n\r\n");
   sock.setNoDelay(true);
-  const c = { sock, buf: Buffer.alloc(0), id: 0, room: null, last: Date.now(), parts: [], n: 0, n0: Date.now() };
+  const c = { sock, buf: Buffer.alloc(0), id: 0, room: null, last: Date.now(), parts: [], n: 0, n0: Date.now(), nm: "", said: [], by: new Set(), told: 0 };
   const v = (url.searchParams.get("v") || "").toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 8) || "x";
   enter(c, (url.searchParams.get("room") || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 8), v, url.searchParams.get("arena") === "1");
   sock.on("data", (d) => { c.buf = Buffer.concat([c.buf, d]); if (c.buf.length > 1 << 18) return drop(c); frames(c); });
@@ -138,7 +143,7 @@ function enter(c, code, v, arena) {
   if (!room) {
     if (rooms.size >= MAX_ROOMS) { send(c, { f: 0, m: { k: "busy" } }); c.sock.end(); return; }
     if (!code) do { code = (arena ? "A" : "P") + crypto.randomBytes(3).toString("hex").toUpperCase(); } while (rooms.has(v + ":" + code));
-    room = { key: v + ":" + code, code, v, arena, playing: false, next: 1, clients: new Map() };
+    room = { key: v + ":" + code, code, v, arena, playing: false, next: 1, clients: new Map(), gone: new Map() };
     rooms.set(room.key, room);
   } else if (!room.arena && (room.playing || room.clients.size >= MAX)) { send(c, { f: 0, m: { k: "busy" } }); c.sock.end(); return; }
   c.room = room;
@@ -153,8 +158,23 @@ function leave(c) {
   if (!room) return;
   c.room = null;
   room.clients.delete(c.id);
+  room.gone.set(c.id, c);                     // who says something bad and runs can still be told on
+  if (room.gone.size > 10) room.gone.delete(room.gone.keys().next().value);
+  c.buf = Buffer.alloc(0);
   for (const o of room.clients.values()) send(o, { f: 0, m: { k: "left", id: c.id } });
   if (room.clients.size === 0) rooms.delete(room.key);
+}
+
+// Somebody tells on hand m.id. What is written down is what the relay itself heard, not what the teller claims.
+function report(c, m) {
+  const o = c.room.clients.get(m.id) || c.room.gone.get(m.id);
+  if (!o || o === c || ++c.told > 20) return;
+  send(c, { f: 0, m: { k: "told" } });
+  if (o.by.has(c.id)) return;
+  o.by.add(c.id);
+  const s = String(m.s || "").slice(0, 60);
+  console.log("REPORT " + JSON.stringify({ at: new Date().toISOString(), room: c.room.code, name: o.nm, words: o.said.includes(s) ? s : "", said: o.said,
+    by: c.nm, count: o.by.size, muted: o.by.size >= REPORTS }));
 }
 
 function frames(c) {
@@ -186,6 +206,13 @@ function frames(c) {
     if (++c.n > 400) return drop(c);           // far more than a match ever sends (about 61 a second)
     if (m.k === "left" || m.k === "join" || m.k === "hi" || m.k === "busy" || m.k === "closed" || m.k === "out") continue;   // only the relay says these
     if (c.room.arena && (m.k === "go" || m.k === "over")) continue;   // an endless brawl is never started or over
+    if (m.k === "report") { report(c, m); continue; }
+    if ((m.k === "me" || m.k === "sit?") && typeof m.nm === "string") c.nm = m.nm.replace(/[^A-Za-z0-9]/g, "").slice(0, 16);
+    if (m.k === "say") {
+      if (c.by.size >= REPORTS) continue;      // told on by enough of them
+      c.said.push(String(m.s || "").slice(0, 60));
+      if (c.said.length > SAID) c.said.shift();
+    }
     if (m.k === "kick") {                      // the host shows somebody out; the others hear that they left
       const o = c.room.clients.get(m.id);
       if (!c.room.arena && !c.room.playing && o && o !== c && c.id === Math.min(...c.room.clients.keys())) {
